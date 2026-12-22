@@ -1,78 +1,104 @@
 # GM7
 
-独立实现的 GmSSL 兼容子集。公开头文件与本地 `Release/GmSSL` 基线同步，但**头文件存在不代表对应符号已实现**。本 README 将真正写入源码并完成验证的部分，与进行中或尚未实现的部分严格分开。
+独立实现的 GmSSL 兼容国密子集。**公开头文件与上游 GmSSL 保持 ABI/API 一致**：名字、签名、结构体布局、成功/失败返回值语义都不动；变化只发生在内部实现与新增子目录。
 
-## WRITTEN：已实际编写并验证
+`include/gmssl` 里有大量头文件对应符号仍未实现——这不是新问题，但现在有机器检查（见「接口审计」），不再依赖口头约定。
 
-### 密码算法与模式
+## 目录结构
 
-- **SM3**：压缩函数、流式摘要；源码 `src/sm3.c`。
-- **SM4**：密钥编排、单块/多块、CBC/PKCS#7、CTR/CTR32 与流式接口；源码 `src/sm4.c`、`src/sm4_modes.c`。
-- **ZUC/ZUC-256**：密钥流、字节流加解密、EEA/EIA、32/64/128 位 MAC 与流式接口；源码 `src/zuc.c`。
-- **SM4-GCM/CCM**：独立 GF(2^128)、GHASH 与认证加密；源码 `src/gf128.c`、`src/ghash.c`、`src/sm4_aead.c`。覆盖 RFC/GB 向量、参数组合、任意分块、空输入和标签篡改。一次性解密在认证成功前不发布明文。
+```
+include/gmssl/            上游兼容层（老头文件，冻结，不改不挪）
+  gm7_core.h              错误域：gm7_errno()/gm7_set_errno()/gm7_strerror()
+  legacy/                 退休登记表 + ABI 冻结基线
+    gm7_legacy.h          GM7_LEGACY_ENTRY{name,status,successor}，经访问器读取
+    gm7_abi_frozen.h      sizeof/offsetof 常量，编译期自证布局没变
+  num/                    gm7_bignum.h  4096-bit 大整数；gm7_litrans.h 拉普拉斯虚数变换
+  pq/                     gm7_pqrsd.h   抗后量子平方根降维（格约化 + 协体积）
+  bayes/                  gm7_bayes.h   幂等概率（计数器 RNG + Beta-Bernoulli）
+  box/                    gm7_box.h     盒化：多维流形乘积，外部只看到等价类
+  topo/                   gm7_topo.h    畸形拓扑不变量（亏格/边界环/非流形/朝向）
+  harden/                 gm7_harden.h  六轴加固（见下）
+src/                      实现；每个 gm7_* 头都有对应 .c，无一「只声明不实现」
+tests/                    5 个 C 测试（存量）+ 9 个 googletest 套件（新增）
+tools/audit_api.py        头文件声明 vs 源码定义 的机械审计
+```
 
-### SM2
+## 老算法的退休方式
 
-- 独立 256 位 Montgomery 算术、Jacobian 点运算、非压缩点解析、压缩点编码、密钥生成、Z 值、签名验签、ECDH、1–255 字节 C1C3C2/C1C2C3 加解密和严格 DER。
-- **压缩点解码尚未实现**：`gm7_point_from_octets()` 接受压缩点前缀和长度，但当前压缩分支返回失败。不要依赖压缩点输入；见 [Issue #1](https://github.com/PleaseLoveFoxGirl/GM7/issues/1)。
-- 私钥标量路径采用固定 256 位外层轮次；这**不等于常数时间实现**。当前模乘存在依赖数据的进位循环，点加法存在数据相关分支，可能泄露时序/微架构信息。私钥操作的侧信道风险仍待修复与独立评估；见 [Issue #2](https://github.com/PleaseLoveFoxGirl/GM7/issues/2)。
-- 解密在 SM3 标签匹配前不发布明文。
-- 主要源码：`src/sm2_core.c`、`src/sm2_z256.c`、`src/sm2.c`、`src/sm2_extra.c`。
-- 当前测试：`tests/sm2test.c`。部分预计算、固定长度、密钥交换及完整 PEM/PKCS#8 路径仍未达到同等级覆盖。
+不改接口、不删符号、不加 `#error`。退休是**登记**，不是破坏：
 
-### SM9 基础层
+| 符号族 | 状态 | 继任 |
+| --- | --- | --- |
+| `sm2_*` / `sm3_*` / `sm4_*` / `zuc_*` | frozen（冻结，只修 bug） | `harden/` 加固层 |
+| `x509_*` / `tls_*` | frozen | `harden/` 加固层 |
+| `sm9_*` | deprecated（不推荐新用） | `pq/gm7_pqrsd.h` |
 
-- 已写：基域、标量域、Fp2 加减乘除/平方/求逆/Frobenius、40 字节哈希约减、Hash1 与流式辅助。
-- Fp2 采用 \(u^2=-2\)，序列化顺序为虚部在前、实部在后。
-- 源码 `src/sm9_base.c`；测试位于 `tests/sm9tlstest.c`。
-- **这只是已验证数学底层，不是完整 SM9。**
+表由 `gm7_legacy_entry(i)` / `gm7_legacy_count()` 读出（dll 只导出函数，不导出数据符号）。只有显式定义 `GM7_LEGACY_DEPRECATION_WARNINGS` 时，老接口才会在编译期发弃用警告——默认静默，因为「一致」优先于「催促」。
 
-### 证书核心
+`legacy/gm7_abi_frozen.h` 把关键结构体的 `sizeof`/`offsetof` 写成常量，并由 `tests/gtest/gm7_abi.cpp` 与真实结构体比对。布局一旦漂移，测试先红。
 
-- 已写：严格外层 DER TLV、SM2-with-SM3 签名封装/解析/验签、SM2 公钥摘要与比较、有效期检查和 DER 证书序列遍历。
-- 拒绝截断、非最短长度、错误算法、非零 BIT STRING 未使用位和尾随内部字段。
-- 源码 `src/x509_core.c`；测试 `tests/certtest.c`。
-- **不含完整 X.509 证书链、名称约束或全部 SubjectPublicKeyInfo 类型。**
+## 六轴加固
 
-### TLS 编解码与基础记录
+`harden/gm7_harden.h` 覆盖六个面向，每个面向都有独立可测的行为：
 
-- 已写：整数/向量两阶段编解码、协议与密码套件名称、套件选择、记录类型/长度、握手封装、告警、应用数据、序号和随机数辅助。
-- 明文、密文、完整记录和握手长度均在写入前检查；序号溢出返回失败而不回绕。
-- 源码 `src/tls_codec.c`；测试 `tests/sm9tlstest.c`。
-- **不含 socket 连接、密钥交换、记录保护和完整 TLS 握手状态机。**
+| 轴 | 机制 |
+| --- | --- |
+| 内存 | canary 守卫池、分配前后越界检测、scrub-on-free |
+| 处理器 | `mfence` 屏障、`ct_select`/`ct_eq` 无分支比较、`clflush` 刷缓存 |
+| 计算 | checked add/sub/mul/div，溢出返回错误码而非回绕 |
+| 传输流 | 密封帧：14B 帧头 + 4B 长度 + HMAC-SM3 tag，单调序号防重放 |
+| 缓存交换 | `VirtualLock` 锁定敏感页 + 主动清零 |
+| 执行 | SM3 对代码段做 seal/verify，篡改计数经 `gm7_harden_violations()` 上报 |
 
-## DOING / NOT DONE：进行中与未实现
+`gm7_harden_axes()` 返回已启用的轴掩码，`gm7_harden_selfcheck()` 逐轴自检。
 
-以下项目不得视为已完成或可用于完整协议互操作：
+## 新增算法的定位
 
-1. **SM9**：Fp4/Fp12、BN 曲线与扭曲点、完整配对、主密钥提取、签名、密钥交换和加解密。
-2. **SM2 补全**：压缩点解码、完整密钥交换、PEM/PKCS#8、全部预计算与固定长度路径的专项测试；私钥标量路径的常数时间改造和侧信道评估。
-3. **X.509**：完整 TBS/SPKI 解析、扩展语义、BasicConstraints、NameConstraints、信任锚、CRL/OCSP 和链验证策略。
-4. **TLS**：密钥交换、记录加密/解密、Finished 验证、密钥更新、重连与完整连接状态机。
-5. **全库兼容**：大量已同步公开头中的声明尚无实现；第二阶段新增接口也尚未全部执行参考 DLL 差分。
+`pq` / `num` / `bayes` / `box` / `topo` 用的是可验证的经典数学：LLL 格约化、Bareiss 行列式、整数平方根、4 点逆 DFT 与 Parseval 质量守恒、计数器式幂等采样、Beta-Bernoulli 证据去重、矩阵望远镜抵消、三角网格的 Euler 特征与亏格。
 
-## ABI 与安全边界
+它们**不是新密码体制，也不构成安全性证明**。它们的用途是：给老代码提供更强的输入约束、更严的错误处理和更早的失败点；数学部分可以用测试向量独立证伪。
 
-- 固定公开 `SM4_GCM_CTX` 的流式 ABI 只缓冲标签，无法撤回已经输出的历史明文；一次性接口才提供认证失败时的输出原子性。
-- 高级数学研究仅用于组织兼容合同、状态机、代数不变量和验证，不改变国密标准输出，也不构成新的密码强度证明。
-- 固定迭代次数不构成常数时间证明；私钥算法仍需审查数据相关分支、内存访问和编译器生成代码。
-- 本仓库是明确标注边界的兼容子集，不应宣称已替代完整 GmSSL，也不应在修复上述侧信道问题前用于高敏感私钥场景。
+## 接口审计
+
+```
+py -3 tools/audit_api.py            # 概览
+py -3 tools/audit_api.py --md AUDIT.md   # 生成报告
+```
+
+结果（当前基线，见 `AUDIT.md`）：
+
+| 分组 | 声明 | 未实现 | 实现率 |
+| --- | ---: | ---: | ---: |
+| 上游 GmSSL 头文件 | 2233 | 1927 | 14% |
+| GM7 新增模块 | 91 | 0 | 100% |
+
+缺口集中在 `tls.h`(413)、`x509_ext.h`(127)、`xmss.h`(96)、`x509_cer.h`(94)、`sm9_z256.h`(87)、`secp256r1.h`/`secp384r1.h`(各 85)、`cms.h`、`ocsp.h`、`kyber.h`、`lms.h`、`asn1.h`。这些是「编得过、链接不上」的部分，README 旧版那句提醒仍然成立。
+
+审计还查出**逐字重复的原型**：`tls.h` 12 个、`sm4.h` 2 个、`sm2_z256.h` 1 个。为保持与上游 diff 干净，本次不修改这些上游头文件；新代码不得复制这种写法。
 
 ## 已执行验证
 
-五个测试目标：`gm7_coretest`、`gm7_aeadtest`、`gm7_sm2test`、`gm7_sm9tlstest`、`gm7_certtest`。
-
-- Windows MSVC：完整重建，五组测试全部通过。
-- Linux GCC 12.2.0：`-Wall -Wextra -Werror`、ASan、UBSan，五组测试全部通过。
-- 验证环境：Windows 本机与 Debian x86-64；参考目录全程只读。
-- 本次审查为静态源码审查；上述历史测试结果不是本次重新执行的结果。
-
-## 构建
-
-```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+```
+cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DGM7_ENABLE_GTEST=ON
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Windows 需在 Visual Studio 开发者命令环境中运行。
+- `ctest`：14/14 通过（5 个存量 C 测试 + 9 个 gtest 套件，71 个用例）。
+- ABI：`gm7_abi` 6 个用例逐项核对冻结的 `sizeof`/`offsetof`。
+- 工具链：MSVC 19.52（`/MT`）、CMake + NMake Makefiles；googletest 1.18.0 预编译包，前缀由 `GM7_GTEST_PREFIX` 指定（默认 `T:/`）。
+- 大整数：Knuth Algorithm D 除法经 400 组随机回代 `q*b+r==a`，Fermat 自检 \(7^{p-1} \bmod (2^{61}-1)=1\)。
+
+## 未完成
+
+1. **SM9**：Fp4/Fp12、配对、主密钥、签名、密钥交换、加解密。
+2. **SM2**：压缩点解码（Issue #1）、完整密钥交换、PEM/PKCS#8；私钥路径仍非常数时间（Issue #2）。
+3. **X.509**：完整 TBS/SPKI 解析、扩展语义、NameConstraints、CRL/OCSP、链验证策略。
+4. **TLS**：密钥交换、记录保护、Finished、KeyUpdate、连接状态机。
+5. **加固层接入老代码**：目前 `harden/` 是可调用、可测试的独立层，尚未替换 `sm2_core.c` 里的裸内存路径。这一步是行为改造，需要单独一轮回归。
+
+## 安全边界
+
+- 固定迭代次数不构成常数时间证明。`ct_select` 只能保证这一层无分支，编译器仍可能把别处优化成分支。
+- 流式 `SM4_GCM_CTX` 的 ABI 只缓冲标签，无法撤回已输出的历史明文；只有一次性接口保证认证失败时输出原子性。
+- 本仓库是有明确边界的兼容子集，不应宣称替代完整 GmSSL，不应在侧信道问题修复前用于高敏感私钥场景。

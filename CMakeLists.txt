@@ -1,14 +1,21 @@
-cmake_minimum_required(VERSION 3.16)
-project(GM7 VERSION 0.1.0 LANGUAGES C)
+﻿cmake_minimum_required(VERSION 3.16)
+project(GM7 VERSION 0.2.0 LANGUAGES C CXX)
 
 option(BUILD_SHARED_LIBS "Build shared library" ON)
 option(GM7_ENABLE_TESTS "Build GM7 tests" ON)
+option(GM7_ENABLE_GTEST "Build the gtest suites" ON)
+set(GM7_GTEST_PREFIX "T:/" CACHE PATH "Prefix where gtest was installed")
 
 if(MSVC)
 	add_compile_options(/utf-8)
+	# the prebuilt gtest in ${GM7_GTEST_PREFIX} is /MT; keep one CRT across the
+	# whole build so that the suites link without /NODEFAULTLIB games.
+	if(GM7_ENABLE_GTEST)
+		set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
 endif()
 
-add_library(gmssl
+set(GM7_SOURCES
 	src/sm3.c
 	src/sm4.c
 	src/sm4_modes.c
@@ -24,7 +31,19 @@ add_library(gmssl
 	src/x509_core.c
 	src/zuc.c
 	src/version.c
+	# --- next generation modules (additive, no legacy symbol touched) ---
+	src/gm7_core.c
+	src/legacy_table.c
+	src/bignum.c
+	src/litrans.c
+	src/pqrsd.c
+	src/bayes.c
+	src/box.c
+	src/topo.c
+	src/harden.c
 )
+
+add_library(gmssl ${GM7_SOURCES})
 target_include_directories(gmssl PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_definitions(gmssl PUBLIC ENABLE_SM4_CCM=1)
 set_target_properties(gmssl PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
@@ -67,4 +86,39 @@ if(GM7_ENABLE_TESTS)
 	target_link_libraries(gm7_certtest PRIVATE gmssl)
 	set_target_properties(gm7_certtest PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 	add_test(NAME gm7_cert COMMAND gm7_certtest)
+endif()
+
+if(GM7_ENABLE_TESTS AND GM7_ENABLE_GTEST)
+	find_package(GTest CONFIG REQUIRED HINTS ${GM7_GTEST_PREFIX})
+
+	# gtest_main is shipped with different runtime flavours; a two-line local
+	# main keeps the suites independent of how gtest was built.
+	add_library(gm7_gtest_main STATIC tests/gtest/gm7_gtest_main.cpp)
+	target_link_libraries(gm7_gtest_main PUBLIC GTest::gtest)
+	target_include_directories(gm7_gtest_main PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests/gtest)
+	enable_testing()
+
+	set(GM7_GTEST_SUITES
+		gm7_abi
+		gm7_bignum
+		gm7_litrans
+		gm7_pqrsd
+		gm7_bayes
+		gm7_box
+		gm7_topo
+		gm7_harden
+		gm7_contract
+	)
+
+	foreach(suite IN LISTS GM7_GTEST_SUITES)
+		add_executable(${suite} tests/gtest/${suite}.cpp)
+		target_link_libraries(${suite} PRIVATE gmssl gm7_gtest_main)
+		target_compile_features(${suite} PRIVATE cxx_std_17)
+		if(MSVC)
+			target_compile_options(${suite} PRIVATE /W4 /EHsc)
+		else()
+			target_compile_options(${suite} PRIVATE -Wall -Wextra)
+		endif()
+		add_test(NAME ${suite} COMMAND ${suite})
+	endforeach()
 endif()
